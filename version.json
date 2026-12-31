@@ -1,0 +1,11 @@
+{
+  "version": "4.0.0",
+  "debianVersion": "4.0.0-1",
+  "releaseDate": "2026-12-29",
+  "architecture": "amd64",
+  "url": "https://tvd-packages.tradingview.com/ubuntu/stable/pool/multiverse/t/tradingview/jammy/tradingview-4.0.0-1_amd64.deb",
+  "size": 139529352,
+  "sha256": "sha256-L0ZTt7x5/VmZTv+Pw0ThqKAonYYM7SB+H8PXRqU/LC8=",
+  "sha256Hex": "2f4653b7bc79fd59994eff8fc344e1a8a0289d860ced207e1fc3d746a53f2c2f",
+  "signingKeyFingerprint": "BB7B63DFD37F1D386191797AC5DE37BA63861F9F"
+}
