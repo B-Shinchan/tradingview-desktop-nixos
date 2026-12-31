@@ -1,0 +1,182 @@
+name: Update TradingView Desktop
+
+on:
+  schedule:
+    # Mondays at 04:41 UTC (10:11 IST); gated below to run strictly every 14 days.
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Run immediately even if this week is an off-week"
+        type: boolean
+        required: false
+        default: true
+      dry_run:
+        description: "Verify upstream update and Nix build without committing changes"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: update-tradingview
+  cancel-in-progress: false
+
+env:
+  BIWEEKLY_ANCHOR_DATE: "2027-01-04"
+
+jobs:
+  gate:
+    name: Bi-weekly schedule gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.parity.outputs.should_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Evaluate 14-day UTC parity gate
+        id: parity
+        env:
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          python3 scripts/biweekly_gate.py
+
+  update:
+    name: Check, verify, and bump TradingView Desktop
+    needs: gate
+    if: ${{ needs.gate.outputs.should_run == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Run pre-Nix offline unit tests (fail fast)
+        run: |
+          python3 -m unittest discover -s tests -v
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Run pinned offline checks and unit tests
+        run: |
+          nix develop --command ruff format --check scripts tests
+          nix develop --command ruff check scripts tests
+          nix develop --command python3 -m unittest discover -s tests -v
+
+      - name: Verify GPG-signed upstream release and hashes
+        id: run_updater
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          args=(
+            --metadata-file version.json
+            --keyring assets/tradingview-desktop-archive-keyring.gpg
+            --github-output "$GITHUB_OUTPUT"
+            --release-notes-file "$NOTES_FILE"
+          )
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+
+          set +e
+          nix develop --command python3 scripts/update.py "${args[@]}"
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            echo "TradingView Desktop is already up to date."
+          elif [ "$rc" -eq 10 ]; then
+            echo "Verified TradingView Desktop update."
+          else
+            echo "Updater failed with exit code $rc." >&2
+            exit "$rc"
+          fi
+
+      - name: Verify formatting, flake checks, and package build
+        if: ${{ steps.run_updater.outputs.updated == 'true' }}
+        run: |
+          nix fmt -- --check flake.nix package.nix
+          nix flake check -L
+          nix build .#default -L
+          rm -f result
+
+      - name: Commit and push verified update
+        if: ${{ steps.run_updater.outputs.updated == 'true' && inputs.dry_run != true }}
+        env:
+          OLD_VERSION: ${{ steps.run_updater.outputs.old_version }}
+          NEW_VERSION: ${{ steps.run_updater.outputs.new_version }}
+        run: |
+          untracked="$(git ls-files --others --exclude-standard)"
+          changed="$(git diff --name-only)"
+          if [ -n "$untracked" ] || [ "$changed" != "version.json" ]; then
+            echo "Unexpected working tree changes before commit:" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "chore(tradingview): update ${OLD_VERSION} -> ${NEW_VERSION}"
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Create GitHub Release
+        if: ${{ steps.run_updater.outputs.updated == 'true' && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.run_updater.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.run_updater.outputs.release_title }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          target_sha="$(git rev-parse HEAD)"
+          if nix develop --command gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${RELEASE_TAG} already exists; skipping creation."
+          else
+            nix develop --command gh release create "$RELEASE_TAG" \
+              --target "$target_sha" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+      - name: Write job summary
+        if: always()
+        env:
+          UPDATED: ${{ steps.run_updater.outputs.updated }}
+          OLD_VERSION: ${{ steps.run_updater.outputs.old_version }}
+          NEW_VERSION: ${{ steps.run_updater.outputs.new_version }}
+          RELEASE_TAG: ${{ steps.run_updater.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.run_updater.outputs.release_title }}
+          RELEASE_DATE: ${{ steps.run_updater.outputs.release_date }}
+          SHA256_SRI: ${{ steps.run_updater.outputs.sha256_sri }}
+          SHA256_HEX: ${{ steps.run_updater.outputs.sha256_hex }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### TradingView Desktop Bi-Weekly Updater (${JOB_STATUS})"
+            echo ""
+            if [ "${UPDATED:-false}" = "true" ]; then
+              echo "- **Result:** Update \`${OLD_VERSION}\` -> \`${NEW_VERSION}\` (\`dry_run=${DRY_RUN:-false}\`)"
+              echo "- **GitHub Release:** \`${RELEASE_TITLE}\` (\`${RELEASE_TAG}\`)"
+              echo "- **Release Date:** \`${RELEASE_DATE}\`"
+              echo "- **SHA-256 (SRI):** \`${SHA256_SRI}\`"
+              echo "- **SHA-256 (Hex):** \`${SHA256_HEX}\`"
+              echo "- **Nix Build & Checks:** Passed"
+            else
+              echo "- **Result:** No update available (current version: \`${OLD_VERSION:-unknown}\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
