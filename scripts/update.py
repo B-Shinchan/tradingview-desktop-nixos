@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import dataclasses
+import datetime
 import difflib
 import email.utils
 import hashlib
@@ -30,6 +31,7 @@ EXIT_UPDATED = 10
 
 REPO_HOST = "tvd-packages.tradingview.com"
 REPO_BASE_URL = f"https://{REPO_HOST}/ubuntu/stable"
+KEYRING_URL = f"https://{REPO_HOST}/keyring.gpg"
 INRELEASE_URL = f"{REPO_BASE_URL}/dists/jammy/InRelease"
 PACKAGES_REL_PATH = "multiverse/binary-amd64/Packages"
 PACKAGES_BY_HASH_PREFIX = f"{REPO_BASE_URL}/dists/jammy/multiverse/binary-amd64/by-hash/SHA256"
@@ -41,12 +43,15 @@ EXPECTED_COMPONENT = "multiverse"
 EXPECTED_PACKAGE = "tradingview"
 EXPECTED_KEY_FINGERPRINT = "BB7B63DFD37F1D386191797AC5DE37BA63861F9F"
 
+KEY_EXPIRY_WARNING_DAYS = 30
+MAX_KEYRING_BYTES = 64 * 1024
 MAX_INRELEASE_BYTES = 1 * 1024 * 1024
 MAX_PACKAGES_BYTES = 5 * 1024 * 1024
 MAX_DEB_BYTES = 512 * 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 60
 
 HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_FPR_RE = re.compile(r"^[0-9A-F]{40,64}$")
 FILENAME_RE = re.compile(
     r"^pool/multiverse/t/tradingview/jammy/tradingview-[0-9A-Za-z.+~:-]+_amd64\.deb$"
 )
@@ -64,6 +69,47 @@ class NetworkError(UpdaterError):
 
 class IntegrityError(UpdaterError):
     exit_code = EXIT_INTEGRITY_ERROR
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyInfo:
+    fingerprints: tuple[str, ...]
+    keygrip: str | None
+    key_id: str | None
+    algo: str | None
+    bits: str | None
+    created_ts: int | None
+    expires_ts: int | None
+    pub_count: int
+    sub_count: int
+    is_revoked: bool
+    has_verified_revocation: bool
+    is_expired: bool
+    has_invalid_record: bool
+    has_good_self_sig: bool
+    has_bad_sig: bool
+    primary_pubkey_packet: bytes | None
+
+    @property
+    def primary_fingerprint(self) -> str:
+        return self.fingerprints[0] if self.fingerprints else ""
+
+    @property
+    def expires_date(self) -> str:
+        if not self.expires_ts:
+            return "never"
+        return datetime.datetime.fromtimestamp(self.expires_ts, datetime.timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyAlert:
+    reason: str
+    title: str
+    pinned_expires: str
+    observed_fingerprints: str
+    details: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,6 +277,533 @@ def sri_to_hex_sha256(sha256_sri: str) -> str:
     if len(raw) != 32:
         raise IntegrityError(f"Invalid SRI SHA-256 byte length: {len(raw)}")
     return raw.hex()
+
+
+def extract_primary_pubkey_packet(keyring_bytes: bytes) -> bytes | None:
+    """Parse OpenPGP binary packets and return the unique tag-6 public-key packet body."""
+    pos = 0
+    total = len(keyring_bytes)
+    tag6_bodies: list[bytes] = []
+
+    while pos < total:
+        ctb = keyring_bytes[pos]
+        if (ctb & 0x80) == 0:
+            return None
+        pos += 1
+
+        if ctb & 0x40:
+            # New-format packet header (RFC 4880 section 4.2.2)
+            tag = ctb & 0x3F
+            if pos >= total:
+                return None
+            first = keyring_bytes[pos]
+            pos += 1
+            if first < 192:
+                length = first
+            elif first < 224:
+                if pos >= total:
+                    return None
+                length = ((first - 192) << 8) + keyring_bytes[pos] + 192
+                pos += 1
+            elif first == 255:
+                if pos + 4 > total:
+                    return None
+                length = int.from_bytes(keyring_bytes[pos : pos + 4], "big")
+                pos += 4
+            else:
+                # Partial body length is not expected in a keyring file.
+                return None
+        else:
+            # Old-format packet header (RFC 4880 section 4.2.1)
+            tag = (ctb >> 2) & 0x0F
+            length_type = ctb & 0x03
+            if length_type == 0:
+                if pos + 1 > total:
+                    return None
+                length = keyring_bytes[pos]
+                pos += 1
+            elif length_type == 1:
+                if pos + 2 > total:
+                    return None
+                length = int.from_bytes(keyring_bytes[pos : pos + 2], "big")
+                pos += 2
+            elif length_type == 2:
+                if pos + 4 > total:
+                    return None
+                length = int.from_bytes(keyring_bytes[pos : pos + 4], "big")
+                pos += 4
+            else:
+                length = total - pos
+
+        if pos + length > total:
+            return None
+        body = keyring_bytes[pos : pos + length]
+        pos += length
+
+        if tag == 6:
+            tag6_bodies.append(body)
+
+    if len(tag6_bodies) != 1:
+        return None
+    return tag6_bodies[0]
+
+
+def inspect_keyring_bytes(keyring_bytes: bytes, *, expected_fpr: str) -> KeyInfo:
+    """Inspect an OpenPGP keyring using gpg in an isolated temporary homedir."""
+    if shutil.which("gpg") is None:
+        raise IntegrityError("Required tool 'gpg' is not available on PATH")
+    if not keyring_bytes or len(keyring_bytes) > MAX_KEYRING_BYTES:
+        raise IntegrityError(f"Keyring size out of bounds: {len(keyring_bytes)} bytes")
+
+    with tempfile.TemporaryDirectory(prefix="tv-gpg-inspect-") as tmpdir:
+        tmp = Path(tmpdir)
+        tmp.chmod(0o700)
+        key_file = tmp / "candidate.gpg"
+        key_file.write_bytes(keyring_bytes)
+
+        imp = subprocess.run(
+            [
+                "gpg",
+                "--homedir",
+                str(tmp),
+                "--batch",
+                "--no-options",
+                "--quiet",
+                "--import",
+                str(key_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if imp.returncode != 0:
+            raise IntegrityError(f"gpg --import failed on keyring: {imp.stderr.strip()}")
+
+        chk = subprocess.run(
+            [
+                "gpg",
+                "--homedir",
+                str(tmp),
+                "--batch",
+                "--no-options",
+                "--check-sigs",
+                "--with-colons",
+                "--with-fingerprint",
+                "--with-keygrip",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode != 0:
+            raise IntegrityError(f"gpg --check-sigs failed on keyring: {chk.stderr.strip()}")
+
+    fingerprints: list[str] = []
+    keygrip: str | None = None
+    key_id: str | None = None
+    algo: str | None = None
+    bits: str | None = None
+    created_ts: int | None = None
+    expires_ts: int | None = None
+    pub_count = 0
+    sub_count = 0
+    is_revoked = False
+    has_verified_revocation = False
+    is_expired = False
+    has_invalid_record = False
+    has_good_self_sig = False
+    has_bad_sig = False
+    in_primary = False
+
+    for line in chk.stdout.splitlines():
+        fields = line.split(":")
+        rec_type = fields[0]
+
+        if rec_type == "pub":
+            pub_count += 1
+            in_primary = True
+            validity = fields[1] if len(fields) > 1 else ""
+            if validity == "r":
+                is_revoked = True
+            if validity == "e":
+                is_expired = True
+            if validity in {"i", "d"}:
+                has_invalid_record = True
+            if pub_count == 1:
+                bits = fields[2] if len(fields) > 2 else None
+                algo = fields[3] if len(fields) > 3 else None
+                key_id = fields[4] if len(fields) > 4 else None
+                if len(fields) > 5 and fields[5].isdigit():
+                    created_ts = int(fields[5])
+                if len(fields) > 6 and fields[6].isdigit():
+                    expires_ts = int(fields[6])
+        elif rec_type == "sub":
+            sub_count += 1
+            in_primary = False
+            validity = fields[1] if len(fields) > 1 else ""
+            if validity == "r":
+                is_revoked = True
+        elif rec_type == "fpr":
+            fpr = (fields[9] if len(fields) > 9 else "").upper()
+            if HEX_FPR_RE.match(fpr) and in_primary:
+                fingerprints.append(fpr)
+        elif rec_type == "grp" and in_primary and keygrip is None:
+            keygrip = (fields[9] if len(fields) > 9 else "").upper() or None
+        elif rec_type in {"uid", "uat"}:
+            validity = fields[1] if len(fields) > 1 else ""
+            if validity == "r":
+                is_revoked = True
+            if validity in {"i", "d"}:
+                has_invalid_record = True
+        elif rec_type == "rev":
+            validity = fields[1] if len(fields) > 1 else ""
+            issuer_fpr = (fields[12] if len(fields) > 12 else "").upper()
+            if validity == "!" and (not expected_fpr or issuer_fpr == expected_fpr):
+                is_revoked = True
+                has_verified_revocation = True
+        elif rec_type == "sig":
+            validity = fields[1] if len(fields) > 1 else ""
+            sig_class = fields[10] if len(fields) > 10 else ""
+            issuer_fpr = (fields[12] if len(fields) > 12 else "").upper()
+            if validity == "-":
+                has_bad_sig = True
+            if (
+                validity == "!"
+                and issuer_fpr == expected_fpr
+                and sig_class.startswith(("10", "11", "12", "13"))
+            ):
+                has_good_self_sig = True
+
+    pubkey_packet = extract_primary_pubkey_packet(keyring_bytes)
+
+    return KeyInfo(
+        fingerprints=tuple(fingerprints),
+        keygrip=keygrip,
+        key_id=key_id,
+        algo=algo,
+        bits=bits,
+        created_ts=created_ts,
+        expires_ts=expires_ts,
+        pub_count=pub_count,
+        sub_count=sub_count,
+        is_revoked=is_revoked,
+        has_verified_revocation=has_verified_revocation,
+        is_expired=is_expired,
+        has_invalid_record=has_invalid_record,
+        has_good_self_sig=has_good_self_sig,
+        has_bad_sig=has_bad_sig,
+        primary_pubkey_packet=pubkey_packet,
+    )
+
+
+def evaluate_keyring_refresh(
+    pinned: KeyInfo,
+    candidate: KeyInfo,
+    *,
+    expected_fpr: str,
+    now_ts: int,
+) -> tuple[str, str]:
+    """Classify a remote keyring candidate against the pinned key.
+
+    Returns (action, detail) where action is one of:
+      - "unchanged": same valid key, no expiry extension needed
+      - "renew": cryptographically identical non-revoked key with strictly later finite expiry
+      - "revoked": cryptographically verified revocation by the pinned key
+      - "rotated": different fingerprint(s) or unexpected extra keys/subkeys
+      - "invalid": malformed, bad signature, or mismatched key material
+    """
+    if candidate.has_verified_revocation:
+        return (
+            "revoked",
+            "Remote keyring contains a verified revocation signature by the pinned key.",
+        )
+
+    if candidate.pub_count != 1 or len(candidate.fingerprints) != 1:
+        found = ", ".join(candidate.fingerprints) or "none"
+        return (
+            "rotated",
+            f"Expected exactly 1 primary key ({expected_fpr}), found {candidate.pub_count} ({found}).",
+        )
+
+    if candidate.primary_fingerprint != expected_fpr:
+        return (
+            "rotated",
+            f"Remote keyring fingerprint {candidate.primary_fingerprint} does not match pinned key {expected_fpr}.",
+        )
+
+    if candidate.sub_count != pinned.sub_count:
+        return (
+            "rotated",
+            f"Remote keyring changed subkey count ({pinned.sub_count} -> {candidate.sub_count}); manual review required.",
+        )
+
+    if (
+        candidate.keygrip is None
+        or pinned.keygrip is None
+        or candidate.keygrip != pinned.keygrip
+        or candidate.primary_pubkey_packet is None
+        or pinned.primary_pubkey_packet is None
+        or candidate.primary_pubkey_packet != pinned.primary_pubkey_packet
+    ):
+        return (
+            "invalid",
+            "Remote keyring public key material or keygrip does not match the pinned key.",
+        )
+
+    if candidate.algo != pinned.algo or candidate.bits != pinned.bits:
+        return "invalid", "Remote keyring algorithm or key size does not match the pinned key."
+
+    if candidate.is_revoked:
+        return "revoked", "Remote keyring marks the pinned key or UID as revoked."
+
+    if candidate.has_invalid_record or candidate.has_bad_sig or not candidate.has_good_self_sig:
+        return (
+            "invalid",
+            "Remote keyring failed self-signature or integrity verification.",
+        )
+
+    if candidate.is_expired or (
+        candidate.expires_ts is not None and candidate.expires_ts <= now_ts
+    ):
+        return (
+            "unchanged",
+            f"Remote keyring still expires on {candidate.expires_date} (not extended yet).",
+        )
+
+    if candidate.expires_ts is None:
+        return (
+            "invalid",
+            "Remote keyring removes finite key expiration; manual review required before accepting.",
+        )
+
+    if pinned.expires_ts is None:
+        return "unchanged", "Pinned key has no finite expiration."
+
+    if candidate.expires_ts > pinned.expires_ts:
+        return (
+            "renew",
+            f"Verified identical key {expected_fpr} with extended expiration "
+            f"({pinned.expires_date} -> {candidate.expires_date}).",
+        )
+
+    return "unchanged", f"Remote keyring matches pinned key (expires {pinned.expires_date})."
+
+
+def canonicalize_verified_keyring(keyring_bytes: bytes, *, expected_fpr: str) -> bytes:
+    """Export only the verified primary key from an isolated GPG homedir."""
+    with tempfile.TemporaryDirectory(prefix="tv-gpg-export-") as tmpdir:
+        tmp = Path(tmpdir)
+        tmp.chmod(0o700)
+        key_file = tmp / "candidate.gpg"
+        key_file.write_bytes(keyring_bytes)
+
+        imp = subprocess.run(
+            [
+                "gpg",
+                "--homedir",
+                str(tmp),
+                "--batch",
+                "--no-options",
+                "--quiet",
+                "--import",
+                str(key_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if imp.returncode != 0:
+            raise IntegrityError(f"gpg --import failed during export: {imp.stderr.strip()}")
+
+        exp = subprocess.run(
+            ["gpg", "--homedir", str(tmp), "--batch", "--no-options", "--export", expected_fpr],
+            capture_output=True,
+            check=False,
+        )
+        if exp.returncode != 0 or not exp.stdout:
+            raise IntegrityError(f"gpg --export failed for {expected_fpr}")
+        return exp.stdout
+
+
+def _sanitize_fpr_list(fprs: tuple[str, ...]) -> str:
+    safe = [f for f in fprs if HEX_FPR_RE.match(f)]
+    return ",".join(safe) if safe else "none"
+
+
+def check_and_maybe_renew_keyring(
+    *,
+    keyring_path: Path,
+    inrelease_bytes: bytes,
+    dry_run: bool,
+    check_only: bool,
+    now_ts: int | None = None,
+) -> tuple[bytes, KeyInfo, bool, str | None, KeyAlert | None]:
+    """Check pinned key expiry and safely handle identical-key renewal or alerts.
+
+    Returns (active_keyring_bytes, active_key_info, keyring_updated, old_expires_date, key_alert).
+    Raises IntegrityError / NetworkError on fail-closed conditions.
+    """
+    current_ts = int(
+        now_ts if now_ts is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    )
+    pinned_bytes = keyring_path.read_bytes()
+    pinned = inspect_keyring_bytes(pinned_bytes, expected_fpr=EXPECTED_KEY_FINGERPRINT)
+
+    if (
+        pinned.pub_count != 1
+        or pinned.primary_fingerprint != EXPECTED_KEY_FINGERPRINT
+        or pinned.is_revoked
+        or pinned.has_invalid_record
+        or pinned.has_bad_sig
+        or not pinned.has_good_self_sig
+    ):
+        raise IntegrityError(
+            f"Pinned keyring {keyring_path} failed integrity validation "
+            f"(fingerprint={pinned.primary_fingerprint!r}, revoked={pinned.is_revoked})."
+        )
+
+    pinned_expired = pinned.is_expired or (
+        pinned.expires_ts is not None and pinned.expires_ts <= current_ts
+    )
+    days_left = (
+        (pinned.expires_ts - current_ts) / 86400.0
+        if pinned.expires_ts is not None
+        else float("inf")
+    )
+
+    try:
+        remote_bytes = fetch_bytes(KEYRING_URL, max_bytes=MAX_KEYRING_BYTES)
+    except UpdaterError as exc:
+        if pinned_expired:
+            alert = KeyAlert(
+                reason="expired",
+                title=f"TradingView APT Signing Key Alert: Expired ({pinned.expires_date})",
+                pinned_expires=pinned.expires_date,
+                observed_fingerprints=EXPECTED_KEY_FINGERPRINT,
+                details=f"Pinned key expired on {pinned.expires_date} and fetching {KEYRING_URL} failed: {exc}",
+            )
+            return pinned_bytes, pinned, False, pinned.expires_date, alert
+        print(f"WARNING: Could not fetch {KEYRING_URL} to check key status: {exc}", file=sys.stderr)
+        alert = None
+        if days_left <= KEY_EXPIRY_WARNING_DAYS:
+            alert = KeyAlert(
+                reason="expiring_soon",
+                title=f"TradingView APT Signing Key Alert: Expiring Soon ({pinned.expires_date})",
+                pinned_expires=pinned.expires_date,
+                observed_fingerprints=EXPECTED_KEY_FINGERPRINT,
+                details=(
+                    f"Pinned key expires on {pinned.expires_date} ({int(days_left)} days remaining) "
+                    f"and {KEYRING_URL} could not be checked: {exc}"
+                ),
+            )
+        return pinned_bytes, pinned, False, None, alert
+
+    try:
+        candidate = inspect_keyring_bytes(remote_bytes, expected_fpr=EXPECTED_KEY_FINGERPRINT)
+    except IntegrityError as exc:
+        alert = KeyAlert(
+            reason="invalid_remote_keyring",
+            title="TradingView APT Signing Key Alert: Invalid Remote Keyring",
+            pinned_expires=pinned.expires_date,
+            observed_fingerprints="invalid",
+            details=f"Remote keyring at {KEYRING_URL} could not be parsed cleanly: {exc}",
+        )
+        if pinned_expired:
+            return pinned_bytes, pinned, False, pinned.expires_date, alert
+        print(f"WARNING: {alert.details}", file=sys.stderr)
+        return pinned_bytes, pinned, False, None, alert
+
+    action, detail = evaluate_keyring_refresh(
+        pinned,
+        candidate,
+        expected_fpr=EXPECTED_KEY_FINGERPRINT,
+        now_ts=current_ts,
+    )
+
+    if action == "renew":
+        clean_bytes = canonicalize_verified_keyring(
+            remote_bytes, expected_fpr=EXPECTED_KEY_FINGERPRINT
+        )
+        clean_info = inspect_keyring_bytes(clean_bytes, expected_fpr=EXPECTED_KEY_FINGERPRINT)
+        recheck_action, recheck_detail = evaluate_keyring_refresh(
+            pinned,
+            clean_info,
+            expected_fpr=EXPECTED_KEY_FINGERPRINT,
+            now_ts=current_ts,
+        )
+        if recheck_action != "renew":
+            raise IntegrityError(f"Canonicalized keyring re-check failed: {recheck_detail}")
+
+        # Verify the renewed keyring actually validates the live InRelease signature.
+        with tempfile.TemporaryDirectory(prefix="tv-gpg-renew-") as tmpdir:
+            tmp_kr = Path(tmpdir) / "renewed.gpg"
+            tmp_kr.write_bytes(clean_bytes)
+            verify_inrelease_signature(inrelease_bytes, tmp_kr)
+
+        old_expires = pinned.expires_date
+        if not dry_run and not check_only:
+            atomic_write_bytes(keyring_path, clean_bytes)
+            print(f"Auto-renewed {keyring_path}: {detail}")
+        else:
+            mode = "Check-only" if check_only else "Dry run"
+            print(f"{mode}: valid same-key renewal available: {detail}")
+        return clean_bytes, clean_info, True, old_expires, None
+
+    if action == "revoked":
+        alert = KeyAlert(
+            reason="revoked",
+            title="TradingView APT Signing Key Alert: Key Revoked",
+            pinned_expires=pinned.expires_date,
+            observed_fingerprints=_sanitize_fpr_list(candidate.fingerprints),
+            details=detail,
+        )
+        return pinned_bytes, pinned, False, pinned.expires_date, alert
+
+    if action in {"rotated", "invalid"}:
+        alert = KeyAlert(
+            reason="key_rotated" if action == "rotated" else "invalid_remote_keyring",
+            title=(
+                "TradingView APT Signing Key Alert: New Key Fingerprint Detected"
+                if action == "rotated"
+                else "TradingView APT Signing Key Alert: Remote Key Mismatch"
+            ),
+            pinned_expires=pinned.expires_date,
+            observed_fingerprints=_sanitize_fpr_list(candidate.fingerprints),
+            details=detail,
+        )
+        if pinned_expired:
+            return pinned_bytes, pinned, False, pinned.expires_date, alert
+        print(
+            f"WARNING: {detail} Continuing with pinned key until {pinned.expires_date}.",
+            file=sys.stderr,
+        )
+        return pinned_bytes, pinned, False, None, alert
+
+    # action == "unchanged"
+    if pinned_expired:
+        alert = KeyAlert(
+            reason="expired",
+            title=f"TradingView APT Signing Key Alert: Expired ({pinned.expires_date})",
+            pinned_expires=pinned.expires_date,
+            observed_fingerprints=EXPECTED_KEY_FINGERPRINT,
+            details=detail,
+        )
+        return pinned_bytes, pinned, False, pinned.expires_date, alert
+
+    if days_left <= KEY_EXPIRY_WARNING_DAYS:
+        alert = KeyAlert(
+            reason="expiring_soon",
+            title=f"TradingView APT Signing Key Alert: Expiring Soon ({pinned.expires_date})",
+            pinned_expires=pinned.expires_date,
+            observed_fingerprints=EXPECTED_KEY_FINGERPRINT,
+            details=(
+                f"Pinned key expires on {pinned.expires_date} ({int(days_left)} days remaining). "
+                f"{detail}"
+            ),
+        )
+        return pinned_bytes, pinned, False, None, alert
+
+    return pinned_bytes, pinned, False, None, None
 
 
 def verify_inrelease_signature(inrelease_bytes: bytes, keyring_path: Path) -> str:
@@ -620,11 +1193,11 @@ def format_metadata_json(release: VerifiedRelease) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def atomic_write_text(target: Path, content: str) -> None:
+def atomic_write_bytes(target: Path, content: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
@@ -632,6 +1205,10 @@ def atomic_write_text(target: Path, content: str) -> None:
     except Exception:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    atomic_write_bytes(target, content.encode("utf-8"))
 
 
 def render_release_notes(release: VerifiedRelease, *, previous_version: str | None = None) -> str:
@@ -683,6 +1260,10 @@ def write_github_outputs(
     release_date: str = "",
     sha256_sri: str = "",
     sha256_hex: str = "",
+    keyring_updated: bool = False,
+    old_key_expires: str = "",
+    new_key_expires: str = "",
+    key_alert: KeyAlert | None = None,
 ) -> None:
     if not github_output:
         return
@@ -690,6 +1271,11 @@ def write_github_outputs(
         f.write(f"updated={'true' if updated else 'false'}\n")
         f.write(f"old_version={old_version}\n")
         f.write(f"new_version={new_version}\n")
+        f.write(f"keyring_updated={'true' if keyring_updated else 'false'}\n")
+        if old_key_expires:
+            f.write(f"old_key_expires={old_key_expires}\n")
+        if new_key_expires:
+            f.write(f"new_key_expires={new_key_expires}\n")
         if release_date:
             f.write(f"release_date={release_date}\n")
         if sha256_sri:
@@ -699,6 +1285,14 @@ def write_github_outputs(
         if updated:
             f.write(f"release_tag=v{new_version}\n")
             f.write(f"release_title=TradingView Desktop {new_version}\n")
+        if key_alert is not None:
+            f.write("key_alert=true\n")
+            f.write(f"key_alert_reason={key_alert.reason}\n")
+            f.write(f"key_alert_title={key_alert.title}\n")
+            f.write(f"pinned_key_expires={key_alert.pinned_expires}\n")
+            f.write(f"observed_key_fingerprints={key_alert.observed_fingerprints}\n")
+        else:
+            f.write("key_alert=false\n")
 
 
 def run_update(
@@ -714,7 +1308,47 @@ def run_update(
     current_debian_version = current["debianVersion"]
 
     inrelease_bytes = fetch_bytes(INRELEASE_URL, max_bytes=MAX_INRELEASE_BYTES)
-    verified_release_text = verify_inrelease_signature(inrelease_bytes, keyring_path)
+
+    (
+        active_keyring_bytes,
+        active_key_info,
+        keyring_updated,
+        old_key_expires,
+        key_alert,
+    ) = check_and_maybe_renew_keyring(
+        keyring_path=keyring_path,
+        inrelease_bytes=inrelease_bytes,
+        dry_run=dry_run,
+        check_only=check_only,
+    )
+
+    # Fail closed immediately on verified revocation!
+    if key_alert is not None and key_alert.reason == "revoked":
+        write_github_outputs(
+            github_output,
+            updated=False,
+            old_version=current_debian_version,
+            new_version=current_debian_version,
+            key_alert=key_alert,
+        )
+        raise IntegrityError(key_alert.details)
+
+    with tempfile.TemporaryDirectory(prefix="tv-gpg-active-") as tmpdir:
+        active_keyring_path = Path(tmpdir) / "active.gpg"
+        active_keyring_path.write_bytes(active_keyring_bytes)
+        try:
+            verified_release_text = verify_inrelease_signature(inrelease_bytes, active_keyring_path)
+        except IntegrityError:
+            if key_alert is not None:
+                write_github_outputs(
+                    github_output,
+                    updated=False,
+                    old_version=current_debian_version,
+                    new_version=current_debian_version,
+                    key_alert=key_alert,
+                )
+            raise
+
     inrelease = parse_inrelease(verified_release_text)
 
     packages_url = f"{PACKAGES_BY_HASH_PREFIX}/{inrelease.packages_sha256}"
@@ -742,7 +1376,7 @@ def run_update(
     if cmp == 0:
         print(
             f"TradingView Desktop is already up to date ({current_debian_version}, "
-            f"InRelease date {inrelease.release_date})."
+            f"InRelease date {inrelease.release_date}, key expires {active_key_info.expires_date})."
         )
         write_github_outputs(
             github_output,
@@ -750,8 +1384,12 @@ def run_update(
             old_version=current_debian_version,
             new_version=current_debian_version,
             release_date=inrelease.release_date,
+            keyring_updated=keyring_updated,
+            old_key_expires=old_key_expires or "",
+            new_key_expires=active_key_info.expires_date if keyring_updated else "",
+            key_alert=key_alert,
         )
-        return EXIT_NO_UPDATE
+        return EXIT_UPDATED if keyring_updated else EXIT_NO_UPDATE
 
     print(
         f"Update available: {current_debian_version} -> {latest.debian_version} "
@@ -766,6 +1404,10 @@ def run_update(
             release_date=inrelease.release_date,
             sha256_sri=hex_to_sri_sha256(latest.sha256_hex),
             sha256_hex=latest.sha256_hex,
+            keyring_updated=keyring_updated,
+            old_key_expires=old_key_expires or "",
+            new_key_expires=active_key_info.expires_date if keyring_updated else "",
+            key_alert=key_alert,
         )
         return EXIT_UPDATED
 
@@ -831,6 +1473,10 @@ def run_update(
         release_date=release.release_date,
         sha256_sri=release.sha256_sri,
         sha256_hex=release.sha256_hex,
+        keyring_updated=keyring_updated,
+        old_key_expires=old_key_expires or "",
+        new_key_expires=active_key_info.expires_date if keyring_updated else "",
+        key_alert=key_alert,
     )
     return EXIT_UPDATED
 
@@ -848,7 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Download and verify the .deb and print the diff without writing version.json.",
+        help="Download and verify the .deb and print the diff without writing files.",
     )
     parser.add_argument(
         "--metadata-file",

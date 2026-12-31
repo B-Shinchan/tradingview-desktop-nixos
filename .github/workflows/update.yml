@@ -56,6 +56,12 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+    outputs:
+      key_alert: ${{ steps.run_updater.outputs.key_alert }}
+      key_alert_reason: ${{ steps.run_updater.outputs.key_alert_reason }}
+      key_alert_title: ${{ steps.run_updater.outputs.key_alert_title }}
+      pinned_key_expires: ${{ steps.run_updater.outputs.pinned_key_expires }}
+      observed_key_fingerprints: ${{ steps.run_updater.outputs.observed_key_fingerprints }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,7 +81,7 @@ jobs:
           nix develop --command ruff check scripts tests
           nix develop --command python3 -m unittest discover -s tests -v
 
-      - name: Verify GPG-signed upstream release and hashes
+      - name: Verify GPG-signed upstream release, key expiry, and hashes
         id: run_updater
         env:
           DRY_RUN: ${{ inputs.dry_run }}
@@ -99,14 +105,14 @@ jobs:
           if [ "$rc" -eq 0 ]; then
             echo "TradingView Desktop is already up to date."
           elif [ "$rc" -eq 10 ]; then
-            echo "Verified TradingView Desktop update."
+            echo "Verified TradingView Desktop package and/or keyring update."
           else
             echo "Updater failed with exit code $rc." >&2
             exit "$rc"
           fi
 
       - name: Verify formatting, flake checks, and package build
-        if: ${{ steps.run_updater.outputs.updated == 'true' }}
+        if: ${{ steps.run_updater.outputs.updated == 'true' || steps.run_updater.outputs.keyring_updated == 'true' }}
         run: |
           nix fmt -- --check flake.nix package.nix
           nix flake check -L
@@ -114,23 +120,53 @@ jobs:
           rm -f result
 
       - name: Commit and push verified update
-        if: ${{ steps.run_updater.outputs.updated == 'true' && inputs.dry_run != true }}
+        if: ${{ (steps.run_updater.outputs.updated == 'true' || steps.run_updater.outputs.keyring_updated == 'true') && inputs.dry_run != true }}
         env:
+          UPDATED: ${{ steps.run_updater.outputs.updated }}
+          KEYRING_UPDATED: ${{ steps.run_updater.outputs.keyring_updated }}
           OLD_VERSION: ${{ steps.run_updater.outputs.old_version }}
           NEW_VERSION: ${{ steps.run_updater.outputs.new_version }}
+          OLD_KEY_EXPIRES: ${{ steps.run_updater.outputs.old_key_expires }}
+          NEW_KEY_EXPIRES: ${{ steps.run_updater.outputs.new_key_expires }}
         run: |
           untracked="$(git ls-files --others --exclude-standard)"
-          changed="$(git diff --name-only)"
-          if [ -n "$untracked" ] || [ "$changed" != "version.json" ]; then
-            echo "Unexpected working tree changes before commit:" >&2
+          if [ -n "$untracked" ]; then
+            echo "Unexpected untracked files before commit:" >&2
             git status --short >&2
             exit 1
           fi
 
+          mapfile -t changed < <(git diff --name-only)
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "No tracked file changes to commit." >&2
+            exit 1
+          fi
+
+          for f in "${changed[@]}"; do
+            case "$f" in
+              version.json|assets/tradingview-desktop-archive-keyring.gpg)
+                ;;
+              *)
+                echo "Unexpected modified file before commit: $f" >&2
+                git status --short >&2
+                exit 1
+                ;;
+            esac
+          done
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add version.json
-          git commit -m "chore(tradingview): update ${OLD_VERSION} -> ${NEW_VERSION}"
+          git add -- "${changed[@]}"
+
+          if [ "${UPDATED:-false}" = "true" ] && [ "${KEYRING_UPDATED:-false}" = "true" ]; then
+            msg="chore(tradingview): update ${OLD_VERSION} -> ${NEW_VERSION} and renew signing key (${OLD_KEY_EXPIRES} -> ${NEW_KEY_EXPIRES})"
+          elif [ "${UPDATED:-false}" = "true" ]; then
+            msg="chore(tradingview): update ${OLD_VERSION} -> ${NEW_VERSION}"
+          else
+            msg="chore(keyring): renew TradingView APT signing key expiry (${OLD_KEY_EXPIRES} -> ${NEW_KEY_EXPIRES})"
+          fi
+
+          git commit -m "$msg"
           git pull --rebase origin main
           git push origin HEAD:main
 
@@ -156,6 +192,9 @@ jobs:
         if: always()
         env:
           UPDATED: ${{ steps.run_updater.outputs.updated }}
+          KEYRING_UPDATED: ${{ steps.run_updater.outputs.keyring_updated }}
+          OLD_KEY_EXPIRES: ${{ steps.run_updater.outputs.old_key_expires }}
+          NEW_KEY_EXPIRES: ${{ steps.run_updater.outputs.new_key_expires }}
           OLD_VERSION: ${{ steps.run_updater.outputs.old_version }}
           NEW_VERSION: ${{ steps.run_updater.outputs.new_version }}
           RELEASE_TAG: ${{ steps.run_updater.outputs.release_tag }}
@@ -163,6 +202,8 @@ jobs:
           RELEASE_DATE: ${{ steps.run_updater.outputs.release_date }}
           SHA256_SRI: ${{ steps.run_updater.outputs.sha256_sri }}
           SHA256_HEX: ${{ steps.run_updater.outputs.sha256_hex }}
+          KEY_ALERT: ${{ steps.run_updater.outputs.key_alert }}
+          KEY_ALERT_REASON: ${{ steps.run_updater.outputs.key_alert_reason }}
           DRY_RUN: ${{ inputs.dry_run }}
           JOB_STATUS: ${{ job.status }}
         run: |
@@ -170,13 +211,76 @@ jobs:
             echo "### TradingView Desktop Bi-Weekly Updater (${JOB_STATUS})"
             echo ""
             if [ "${UPDATED:-false}" = "true" ]; then
-              echo "- **Result:** Update \`${OLD_VERSION}\` -> \`${NEW_VERSION}\` (\`dry_run=${DRY_RUN:-false}\`)"
+              echo "- **Package Update:** \`${OLD_VERSION}\` -> \`${NEW_VERSION}\` (\`dry_run=${DRY_RUN:-false}\`)"
               echo "- **GitHub Release:** \`${RELEASE_TITLE}\` (\`${RELEASE_TAG}\`)"
               echo "- **Release Date:** \`${RELEASE_DATE}\`"
               echo "- **SHA-256 (SRI):** \`${SHA256_SRI}\`"
               echo "- **SHA-256 (Hex):** \`${SHA256_HEX}\`"
-              echo "- **Nix Build & Checks:** Passed"
             else
-              echo "- **Result:** No update available (current version: \`${OLD_VERSION:-unknown}\`)"
+              echo "- **Package Update:** Already up to date (\`${OLD_VERSION:-unknown}\`)"
+            fi
+            if [ "${KEYRING_UPDATED:-false}" = "true" ]; then
+              echo "- **APT Signing Key:** Safely auto-renewed same fingerprint (\`${OLD_KEY_EXPIRES}\` -> \`${NEW_KEY_EXPIRES}\`)"
+            fi
+            if [ "${KEY_ALERT:-false}" = "true" ]; then
+              echo "- **APT Signing Key Alert:** \`${KEY_ALERT_REASON}\` (alert job will open/deduplicate a GitHub Issue)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  alert:
+    name: Open deduplicated APT signing key alert
+    needs: update
+    if: ${{ always() && needs.update.outputs.key_alert == 'true' && inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Create alert issue if not already open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REASON: ${{ needs.update.outputs.key_alert_reason }}
+          TITLE: ${{ needs.update.outputs.key_alert_title }}
+          PINNED_EXPIRES: ${{ needs.update.outputs.pinned_key_expires }}
+          OBSERVED_FPRS: ${{ needs.update.outputs.observed_key_fingerprints }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          existing="$(gh issue list --repo "$REPO" --state open --search "\"$TITLE\" in:title" --json number,title --jq '[.[] | select(.title == env.TITLE)] | .[0].number // empty')"
+          if [ -n "$existing" ]; then
+            echo "Alert issue #${existing} is already open for '${TITLE}'; skipping duplicate."
+            exit 0
+          fi
+
+          body_file="${RUNNER_TEMP}/key-alert.md"
+          cat > "$body_file" <<EOF
+          ### TradingView APT Signing Key Alert
+
+          - **Reason:** \`${REASON}\`
+          - **Pinned Fingerprint:** \`BB7B63DFD37F1D386191797AC5DE37BA63861F9F\`
+          - **Pinned Key Expiry:** \`${PINNED_EXPIRES}\`
+          - **Observed Remote Fingerprint(s):** \`${OBSERVED_FPRS}\`
+          - **Workflow Run:** ${RUN_URL}
+
+          #### Why No Automatic Trust Change Was Made
+
+          This repository refuses to auto-trust a different fingerprint, unexpected subkey, revoked key, or unverified keyring from \`tvd-packages.tradingview.com\`. Only a cryptographically identical, non-revoked renewal of the pinned key with a valid newer self-signature is accepted automatically.
+
+          Already-installed TradingView Desktop setups keep working normally because Nix builds against the pinned SHA-256 hash in \`version.json\`.
+
+          #### Manual Review Steps
+
+          \`\`\`bash
+          curl -fsSL https://tvd-packages.tradingview.com/keyring.gpg -o /tmp/tv-keyring.gpg
+          gpg --show-keys --with-fingerprint /tmp/tv-keyring.gpg
+          \`\`\`
+
+          1. Cross-check the new fingerprint against TradingView's official desktop docs and independent Linux packaging sources.
+          2. Only if verified legitimate, replace \`assets/tradingview-desktop-archive-keyring.gpg\` and update \`EXPECTED_KEY_FINGERPRINT\` in \`scripts/update.py\` (and \`README.md\` / \`version.json\`).
+          3. Run \`nix flake check -L\` and \`nix run .#update -- --check-only\`, then commit and push.
+          EOF
+
+          gh issue create \
+            --repo "$REPO" \
+            --title "$TITLE" \
+            --body-file "$body_file"

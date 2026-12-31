@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import datetime
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -182,6 +184,156 @@ class TestUpdateParsing(unittest.TestCase):
         )
         self.assertEqual(data["signingKeyFingerprint"], update.EXPECTED_KEY_FINGERPRINT)
         update._validate_url(data["url"])
+
+
+@unittest.skipUnless(shutil.which("gpg"), "gpg not available")
+class TestKeyringLifecycle(unittest.TestCase):
+    def _gpg(self, home: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
+        proc = subprocess.run(
+            ["gpg", "--homedir", str(home), "--batch", "--yes", "--no-options", *args],
+            input=input_bytes,
+            capture_output=True,
+            check=True,
+        )
+        return proc.stdout
+
+    def _gen_key(self, home: Path, uid: str, expire: str) -> str:
+        self._gpg(
+            home,
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            uid,
+            "rsa2048",
+            "sign,cert",
+            expire,
+        )
+        out = self._gpg(home, "--list-keys", "--with-colons").decode("utf-8")
+        for line in out.splitlines():
+            if line.startswith("fpr:"):
+                return line.split(":")[9].upper()
+        raise AssertionError("No fingerprint returned by gpg")
+
+    def test_inspect_real_pinned_keyring(self) -> None:
+        kr = (ROOT / "assets/tradingview-desktop-archive-keyring.gpg").read_bytes()
+        info = update.inspect_keyring_bytes(kr, expected_fpr=update.EXPECTED_KEY_FINGERPRINT)
+        self.assertEqual(info.primary_fingerprint, update.EXPECTED_KEY_FINGERPRINT)
+        self.assertEqual(info.pub_count, 1)
+        self.assertEqual(info.sub_count, 0)
+        self.assertFalse(info.is_revoked)
+        self.assertTrue(info.has_good_self_sig)
+        self.assertFalse(info.has_bad_sig)
+        self.assertIsNotNone(info.keygrip)
+        self.assertIsNotNone(info.primary_pubkey_packet)
+        self.assertEqual(info.expires_date, "2027-04-05")
+
+    def test_same_key_extension_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            home.chmod(0o700)
+            fpr = self._gen_key(home, "Test Key <test@example.com>", "30d")
+            pinned_bytes = self._gpg(home, "--export", fpr)
+            pinned = update.inspect_keyring_bytes(pinned_bytes, expected_fpr=fpr)
+
+            self._gpg(home, "--passphrase", "", "--quick-set-expire", fpr, "365d")
+            extended_bytes = self._gpg(home, "--export", fpr)
+            extended = update.inspect_keyring_bytes(extended_bytes, expected_fpr=fpr)
+
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            action, _ = update.evaluate_keyring_refresh(
+                pinned, extended, expected_fpr=fpr, now_ts=now_ts
+            )
+            self.assertEqual(action, "renew")
+
+            # Identical key without extension is unchanged
+            action_same, _ = update.evaluate_keyring_refresh(
+                pinned, pinned, expected_fpr=fpr, now_ts=now_ts
+            )
+            self.assertEqual(action_same, "unchanged")
+
+    def test_different_key_is_rejected_as_rotated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home1 = Path(tmpdir) / "h1"
+            home2 = Path(tmpdir) / "h2"
+            home1.mkdir()
+            home2.mkdir()
+            home1.chmod(0o700)
+            home2.chmod(0o700)
+
+            fpr1 = self._gen_key(home1, "Key 1 <k1@example.com>", "90d")
+            fpr2 = self._gen_key(home2, "Key 2 <k2@example.com>", "365d")
+            pinned = update.inspect_keyring_bytes(
+                self._gpg(home1, "--export", fpr1), expected_fpr=fpr1
+            )
+            other = update.inspect_keyring_bytes(
+                self._gpg(home2, "--export", fpr2), expected_fpr=fpr1
+            )
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            action, _ = update.evaluate_keyring_refresh(
+                pinned, other, expected_fpr=fpr1, now_ts=now_ts
+            )
+            self.assertEqual(action, "rotated")
+
+    def test_revoked_key_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            home.chmod(0o700)
+            fpr = self._gen_key(home, "Revoke Me <r@example.com>", "90d")
+            pinned = update.inspect_keyring_bytes(
+                self._gpg(home, "--export", fpr), expected_fpr=fpr
+            )
+            rev_file = home / "openpgp-revocs.d" / f"{fpr}.rev"
+            rev_text = rev_file.read_text(encoding="utf-8").replace(
+                ":-----BEGIN PGP", "-----BEGIN PGP", 1
+            )
+            self._gpg(home, "--import", input_bytes=rev_text.encode("utf-8"))
+            revoked = update.inspect_keyring_bytes(
+                self._gpg(home, "--export", fpr), expected_fpr=fpr
+            )
+            self.assertTrue(revoked.has_verified_revocation)
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            action, _ = update.evaluate_keyring_refresh(
+                pinned, revoked, expected_fpr=fpr, now_ts=now_ts
+            )
+            self.assertEqual(action, "revoked")
+
+    def test_extra_subkey_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            home.chmod(0o700)
+            fpr = self._gen_key(home, "Subkey Test <s@example.com>", "90d")
+            pinned = update.inspect_keyring_bytes(
+                self._gpg(home, "--export", fpr), expected_fpr=fpr
+            )
+            self._gpg(home, "--passphrase", "", "--quick-add-key", fpr, "rsa2048", "sign", "365d")
+            with_sub = update.inspect_keyring_bytes(
+                self._gpg(home, "--export", fpr), expected_fpr=fpr
+            )
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            action, _ = update.evaluate_keyring_refresh(
+                pinned, with_sub, expected_fpr=fpr, now_ts=now_ts
+            )
+            self.assertEqual(action, "rotated")
+
+    def test_extract_primary_pubkey_packet_rejects_garbage(self) -> None:
+        self.assertIsNone(update.extract_primary_pubkey_packet(b"not a gpg keyring"))
+        self.assertIsNone(update.extract_primary_pubkey_packet(b""))
+
+    def test_no_expiry_extension_is_rejected_for_manual_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            home.chmod(0o700)
+            fpr = self._gen_key(home, "No Expire <n@example.com>", "30d")
+            pinned = update.inspect_keyring_bytes(
+                self._gpg(home, "--export", fpr), expected_fpr=fpr
+            )
+            self._gpg(home, "--passphrase", "", "--quick-set-expire", fpr, "0")
+            never = update.inspect_keyring_bytes(self._gpg(home, "--export", fpr), expected_fpr=fpr)
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            action, _ = update.evaluate_keyring_refresh(
+                pinned, never, expected_fpr=fpr, now_ts=now_ts
+            )
+            self.assertEqual(action, "invalid")
 
 
 class TestBiweeklyGate(unittest.TestCase):

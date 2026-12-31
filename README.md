@@ -215,14 +215,23 @@ Live upstream metadata is stored in [`version.json`](./version.json) (initial ba
 On each run, [`scripts/update.py`](./scripts/update.py):
 
 1. Fetches `InRelease` over HTTPS from `tvd-packages.tradingview.com` (strict host, redirect, and size checks).
-2. Verifies the clearsign PGP signature using `gpgv` against the pinned keyring in [`assets/tradingview-desktop-archive-keyring.gpg`](./assets/tradingview-desktop-archive-keyring.gpg) and confirms the signing fingerprint matches `BB7B63DFD37F1D386191797AC5DE37BA63861F9F`.
-3. Fetches `multiverse/binary-amd64/Packages` via `Acquire-By-Hash` and verifies its exact size and SHA-256 against the signed `InRelease`.
-4. Selects the latest `tradingview` (`amd64`) version using Debian version ordering (`dpkg --compare-versions` cross-checked against a pure-Python comparator) and refuses downgrades or unsafe filenames.
-5. Streams the `.deb` archive, verifies exact byte length, SHA-256, `dpkg-deb -f` control metadata, and payload layout.
-6. Updates `version.json` atomically, verifies `nix fmt -- --check`, `nix flake check -L`, and `nix build .#default -L`, commits only `version.json`, pushes to `main`, and publishes a GitHub Release (`v<debianVersion>`).
+2. Inspects the pinned keyring ([`assets/tradingview-desktop-archive-keyring.gpg`](./assets/tradingview-desktop-archive-keyring.gpg)) and checks TradingView's `keyring.gpg` for key extensions, revocations, or rotations:
+   - **Same key, extended expiry:** Automatically accepted *only* if it has the exact same fingerprint (`BB7B63DFD37F1D386191797AC5DE37BA63861F9F`), keygrip, and raw OpenPGP public-key packet bytes, zero unexpected subkeys, is not revoked, carries a valid self-signature with a strictly newer finite expiration date, and passes `gpgv` verification against the live `InRelease`.
+   - **Revoked key:** Fails closed immediately and opens a deduplicated GitHub Issue alert.
+   - **New fingerprint / unexpected subkey / invalid keyring:** Never auto-trusted; opens a deduplicated GitHub Issue alert with manual verification steps (and fails closed once the pinned key expires).
+   - **Within 30 days of expiry (not yet extended):** Continues verifying with the still-valid pinned key and opens a deduplicated heads-up GitHub Issue alert.
+3. Verifies the clearsign PGP signature of `InRelease` using `gpgv` against the active verified keyring and confirms the signing fingerprint matches `BB7B63DFD37F1D386191797AC5DE37BA63861F9F`.
+4. Fetches `multiverse/binary-amd64/Packages` via `Acquire-By-Hash` and verifies its exact size and SHA-256 against the signed `InRelease`.
+5. Selects the latest `tradingview` (`amd64`) version using Debian version ordering (`dpkg --compare-versions` cross-checked against a pure-Python comparator) and refuses downgrades or unsafe filenames.
+6. Streams the `.deb` archive, verifies exact byte length, SHA-256, `dpkg-deb -f` control metadata, and payload layout.
+7. Runs `nix fmt -- --check`, `nix flake check -L`, and `nix build .#default -L`, commits only `version.json` and/or the safely renewed `assets/tradingview-desktop-archive-keyring.gpg`, pushes to `main`, and publishes a GitHub Release (`v<debianVersion>`) when the app version changes.
 
 > [!WARNING]
-> **GPG Signing Key Expiry (`2027-04-05`):** TradingView's current APT archive signing key (`BB7B63DFD37F1D386191797AC5DE37BA63861F9F`) expires on **2027-04-05**. When TradingView rotates or renews the key, the updater intentionally fails loudly rather than trusting an unpinned key. Verify the new key fingerprint from `https://tvd-packages.tradingview.com/keyring.gpg` and update `assets/tradingview-desktop-archive-keyring.gpg`, `EXPECTED_KEY_FINGERPRINT` in `scripts/update.py`, and `version.json`.
+> **GPG Signing Key Expiry (`2027-04-05`):** TradingView's current APT archive signing key (`BB7B63DFD37F1D386191797AC5DE37BA63861F9F`) expires on **2027-04-05 15:56:45 UTC**. If TradingView extends the **same** key, the updater renews it automatically after cryptographic verification. If TradingView rotates to a **new** fingerprint (or revokes the key), the updater intentionally refuses to auto-trust it and opens a GitHub Issue alert so you can verify `https://tvd-packages.tradingview.com/keyring.gpg` and update `assets/tradingview-desktop-archive-keyring.gpg` and `EXPECTED_KEY_FINGERPRINT` in `scripts/update.py` manually.
+
+### Repository Permissions
+
+Keep GitHub's **Settings → Actions → General → Workflow permissions** set to **Read repository contents and packages permissions** (least privilege). Both workflows declare `permissions: {}` at the top level and grant only the minimum per-job scopes (`contents: read` for CI/gate, `contents: write` for committing verified bumps/releases, and `issues: write` on the separate `alert` job for opening deduplicated key alerts). Note that if you enable branch protection rulesets on `main`, ensure `github-actions[bot]` is allowed to push or switch the updater to a pull-request flow.
 
 ### Checking for Updates Locally
 
